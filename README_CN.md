@@ -1,4 +1,4 @@
-# 🚀 [观看视频教程](https://www.bilibili.com/video/BV1iWwtztEQf/)
+# 🚀 [观看视频教程](https://www.bilibili.com/video/BV1zUf2BGEgn/)
 
 <div align="center">
 
