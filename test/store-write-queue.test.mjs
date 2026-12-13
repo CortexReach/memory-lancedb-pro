@@ -886,8 +886,10 @@ describe("MemoryStore write queue", () => {
     const { store, dir } = makeStore();
     try {
       const entry = await store.store(makeEntry(1));
+      // Single-quoted literal: lancedb >=0.39 parses double-quoted values as
+      // field identifiers, so JSON.stringify() (double quotes) is rejected.
       await store.table.update({
-        where: `id = ${JSON.stringify(entry.id)}`,
+        where: `id = '${entry.id}'`,
         valuesSql: { scope: "NULL" },
       });
 
@@ -901,7 +903,7 @@ describe("MemoryStore write queue", () => {
 
       assert.ok(result.entry);
       const rows = await store.table.query()
-        .where(`id = ${JSON.stringify(entry.id)}`)
+        .where(`id = '${entry.id}'`)
         .toArray();
       assert.equal(rows.length, 1);
       assert.equal(rows[0].scope, "global");
