@@ -943,7 +943,10 @@ export class MemoryStore {
                     };
                     try {
                         lockedTable = await db.createTable(TABLE_NAME, [schemaEntry]);
-                        await lockedTable.delete('id = "__schema__"');
+                        // Single quotes: lancedb >=0.39 parses double-quoted literals as
+                        // field identifiers and rejects the filter ("No field named
+                        // __schema__"). Single-quoted string literals work on 0.26 and 0.39.
+                        await lockedTable.delete("id = '__schema__'");
                     }
                     catch (createErr) {
                         // Race: another caller (or eventual consistency) created the table

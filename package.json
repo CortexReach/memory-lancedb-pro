@@ -49,7 +49,7 @@
     "version": "node scripts/sync-plugin-version.mjs openclaw.plugin.json package.json && git add openclaw.plugin.json"
   },
   "dependencies": {
-    "@lancedb/lancedb": "^0.26.2",
+    "@lancedb/lancedb": "^0.39.0",
     "@sinclair/typebox": "0.34.48",
     "apache-arrow": "18.1.0",
     "json5": "^2.2.3",
@@ -73,5 +73,11 @@
     "commander": "^14.0.0",
     "jiti": "^2.6.1",
     "typescript": "^5.9.3"
+  },
+  "allowScripts": {
+    "onnxruntime-node@1.19.2": true,
+    "sharp@0.33.5": true,
+    "@lancedb/lancedb-darwin-arm64@0.26.2": true,
+    "@lancedb/lancedb-darwin-arm64@0.39.0": true
   }
 }
