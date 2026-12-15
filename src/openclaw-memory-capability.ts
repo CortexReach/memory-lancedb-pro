@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { isMemoryActiveAt, isMemoryExpired, parseSmartMetadata } from "./smart-metadata.js";
 import { homedir } from "node:os";
 import { join, relative, resolve, sep } from "node:path";
 import { readdir, stat } from "node:fs/promises";
@@ -113,6 +115,7 @@ type MemoryCapabilityParams = {
       query: string;
       limit: number;
       scopeFilter?: string[];
+      signal?: AbortSignal;
       source?: "manual" | "auto-recall" | "cli";
     }): Promise<RetrievalResultLike[]>;
   };
@@ -701,11 +704,173 @@ export function createMemoryLancePublicArtifactsProvider() {
   };
 }
 
+
+type NativeReference = { providerId: string; id: string; revision?: string; fragment?: string };
+type NativeAudience = {
+  kind: "owner-private" | "conversation";
+  agentId: string;
+};
+type NativeOpen = {
+  agentId: string;
+  purpose?: "default" | "status" | "cli";
+  context: {
+    authority:
+      | { kind: "operator"; scopes: readonly string[] }
+      | { kind: "session"; sandboxed: boolean; audience?: NativeAudience }
+      | { kind: "host" };
+    assertCurrent(): void;
+    signal?: AbortSignal;
+  };
+};
+type NativeSearch = {
+  query: string;
+  maxResults?: number;
+  minScore?: number;
+  sources?: MemorySource[];
+  cursor?: string;
+  activeProjectKeys?: readonly string[];
+};
+
+const NATIVE_PROVIDER_ID = "memory-lancedb-pro";
+
+function memoryReference(entry: MemoryEntryLike): NativeReference {
+  // Stable row IDs may be updated in place. Bind a cited revision to the text.
+  return {
+    providerId: NATIVE_PROVIDER_ID,
+    id: entry.id,
+    revision: createHash("sha256").update(entry.text).digest("hex"),
+  };
+}
+
+function createNativeProviderRuntime(params: MemoryCapabilityParams) {
+  return {
+    async open({ agentId, purpose, context }: NativeOpen) {
+      context.assertCurrent();
+      context.signal?.throwIfAborted();
+      const { authority } = context;
+      const canRead = purpose !== "status" && (
+        (authority.kind === "operator" && authority.scopes.some(
+          (scope) => scope === "operator.read" || scope === "operator.admin" || scope === "operator.write",
+        )) ||
+        (authority.kind === "session" && !authority.sandboxed &&
+          authority.audience?.kind === "owner-private" && authority.audience.agentId === agentId)
+      );
+      const canSearchSessions = params.canonicalCorpus?.enabled === true &&
+        params.canonicalCorpus.includeSessionTranscripts === true;
+      const sources: readonly MemorySource[] = canSearchSessions ? ["memory", "sessions"] : ["memory"];
+      let closed = false;
+      const assertCurrent = () => {
+        if (closed) throw new Error("Memory provider lease closed.");
+        context.assertCurrent();
+        context.signal?.throwIfAborted();
+      };
+      const resolveScopes = () => {
+        assertCurrent();
+        if (!canRead) throw new Error("Memory access denied.");
+        // undefined is the store's internal bypass sentinel, not a host read grant.
+        const filter = params.resolveScopeFilterForAgent?.(agentId);
+        return filter?.length ? [...filter] : [];
+      };
+      const readSource = (entry: MemoryEntryLike, scopes: readonly string[]): MemorySource | null => {
+        if (!entry.scope || !scopes.includes(entry.scope)) return null;
+        const lifecycle = parseSmartMetadata(entry.metadata);
+        if (!isMemoryActiveAt(lifecycle) || isMemoryExpired(lifecycle)) return null;
+        const corpus = parseCanonicalCorpusMetadata(entry.metadata);
+        // Canonical corpus provenance is narrower than the general scope ACL.
+        if (corpus?.agentId && corpus.agentId !== agentId) return null;
+        if (corpus?.source === "sessions") {
+          return canSearchSessions && corpus.agentId === agentId ? "sessions" : null;
+        }
+        return "memory";
+      };
+      const provider = {
+        capabilities: { sources, pagination: false, projectFilter: false, candidates: [] as const },
+        async search(request: NativeSearch) {
+          const scopes = resolveScopes();
+          const requested = request.sources?.length ? request.sources : sources;
+          if (requested.some((source) => !sources.includes(source)) ||
+              request.cursor !== undefined || request.activeProjectKeys?.length) {
+            throw new Error("Unsupported memory search option.");
+          }
+          const query = request.query.trim();
+          if (!query || scopes.length === 0) return { hits: [], coverage: "complete" as const };
+          if (!params.retriever) throw new Error("Memory retrieval is unavailable.");
+          const limit = clampResultLimit(request.maxResults);
+          let candidates: RetrievalResultLike[];
+          try {
+            candidates = await params.retriever.retrieve({
+              query,
+              limit: Math.min(20, limit * 3),
+              scopeFilter: scopes,
+              signal: context.signal,
+            });
+          } catch {
+            assertCurrent();
+            throw new Error("Memory search failed. Check the Gateway log.");
+          }
+          const currentScopes = resolveScopes();
+          const hits = candidates.flatMap((result) => {
+            const source = readSource(result.entry, currentScopes);
+            if (!source || !requested.includes(source) || !Number.isFinite(result.score) ||
+                result.score < (request.minScore ?? 0)) return [];
+            const reference = memoryReference(result.entry);
+            const excerpt = result.entry.text.slice(0, 2_000).replace(/[\uD800-\uDBFF]$/, "");
+            return [{ reference, excerpt, score: result.score, source,
+              citations: [{ label: NATIVE_PROVIDER_ID + ":" + reference.id, reference }] }];
+          }).slice(0, limit);
+          return { hits };
+        },
+        async get(request: { reference: NativeReference; from?: number; lines?: number }) {
+          const scopes = resolveScopes();
+          const ref = request.reference;
+          if (scopes.length === 0 || ref.providerId !== NATIVE_PROVIDER_ID ||
+              ref.fragment !== undefined || !ref.id || ref.id.length > 256) {
+            return { status: "not_found" as const };
+          }
+          if (!params.store) throw new Error("Memory store is unavailable.");
+          let entry: MemoryEntryLike | null;
+          try {
+            entry = await params.store.getById(ref.id, scopes);
+          } catch {
+            assertCurrent();
+            throw new Error("Memory read failed. Check the Gateway log.");
+          }
+          const currentScopes = resolveScopes();
+          if (!entry || entry.id !== ref.id || !readSource(entry, currentScopes)) {
+            return { status: "not_found" as const };
+          }
+          const reference = memoryReference(entry);
+          if (ref.revision !== undefined && ref.revision !== reference.revision) {
+            return { status: "not_found" as const };
+          }
+          const { text, from, lines, truncated, nextFrom } = buildReadResult(
+            entry, "", request.from, Math.min(250, request.lines ?? 250),
+          );
+          return { status: "ok" as const, reference, text, from, lines, truncated, nextFrom };
+        },
+        async health() {
+          assertCurrent();
+          const status = params.getRuntimeStatus();
+          if (!params.store || !params.retriever || !status.retrievalAvailable) {
+            return { status: "unavailable" as const, message: "Memory retrieval is unavailable." };
+          }
+          return status.embeddingAvailable
+            ? { status: "ready" as const }
+            : { status: "degraded" as const, message: "Memory embedding is unavailable." };
+        },
+        async close() { closed = true; },
+      };
+      return { provider };
+    },
+  };
+}
+
 export function createOpenClawMemoryCapability(params: MemoryCapabilityParams) {
   const managers = new Set<MemorySearchManager>();
   return {
     promptBuilder: buildMemoryLancePromptSection,
     flushPlanResolver: buildMemoryLanceFlushPlan,
+    providerRuntime: createNativeProviderRuntime(params),
     runtime: {
       async getMemorySearchManager(runtimeParams: { agentId?: string }) {
         const manager = await createMemoryLanceSearchManager(params, runtimeParams.agentId ?? "main");

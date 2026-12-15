@@ -428,3 +428,25 @@ When changing retrieval or hook behavior, update all three artifacts together:
 - regression tests that prove the changed behavior
 
 That keeps operational guidance aligned with actual behavior and prevents README drift.
+
+
+## Native provider runtime (OpenClaw 2026.12)
+
+The plugin registers a read-only `providerRuntime` alongside the existing file-shaped runtime.
+On a host that selects the native provider, use Gateway `memory.search` with
+`version: 2`, `memory.get` with the returned reference, and `memory.status`.
+Search reads the existing LanceDB index; it does not index files or trigger writes.
+Session search is available only with canonical transcript indexing enabled and
+is limited to transcripts attributed to the opened agent. Neutral writes,
+pagination, project-filtered requests, and automatic recall candidates are not advertised.
+Existing plugin tools, corpus sync, and legacy manager registration are kept.
+On new hosts the Gateway v1 search response is a legacy-provider surface;
+v1 clients must migrate to v2 when the host selects this native provider.
+
+The adapter relies on the host's authenticated caller context and the existing
+plugin scope ACL. It never treats an agent ID, a reference or a session key as
+authorization; status does not read content or return host paths.
+
+The opt-in Gateway smoke test uses a mock embedding server and a temporary
+OpenClaw state directory. Set OPENCLAW_TEST_ENTRY to the official openclaw.mjs
+entry point, then run: node test/openclaw-provider-gateway.mjs.

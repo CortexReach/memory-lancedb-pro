@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { isMemoryActiveAt, isMemoryExpired, parseSmartMetadata } from "./smart-metadata.js";
 import { homedir } from "node:os";
 import { join, relative, resolve, sep } from "node:path";
 import { readdir, stat } from "node:fs/promises";
@@ -509,11 +511,148 @@ export function createMemoryLancePublicArtifactsProvider() {
         },
     };
 }
+const NATIVE_PROVIDER_ID = "memory-lancedb-pro";
+function memoryReference(entry) {
+    // Stable row IDs may be updated in place. Bind a cited revision to the text.
+    return {
+        providerId: NATIVE_PROVIDER_ID,
+        id: entry.id,
+        revision: createHash("sha256").update(entry.text).digest("hex"),
+    };
+}
+function createNativeProviderRuntime(params) {
+    return {
+        async open({ agentId, purpose, context }) {
+            context.assertCurrent();
+            context.signal?.throwIfAborted();
+            const { authority } = context;
+            const canRead = purpose !== "status" && ((authority.kind === "operator" && authority.scopes.some((scope) => scope === "operator.read" || scope === "operator.admin" || scope === "operator.write")) ||
+                (authority.kind === "session" && !authority.sandboxed &&
+                    authority.audience?.kind === "owner-private" && authority.audience.agentId === agentId));
+            const canSearchSessions = params.canonicalCorpus?.enabled === true &&
+                params.canonicalCorpus.includeSessionTranscripts === true;
+            const sources = canSearchSessions ? ["memory", "sessions"] : ["memory"];
+            let closed = false;
+            const assertCurrent = () => {
+                if (closed)
+                    throw new Error("Memory provider lease closed.");
+                context.assertCurrent();
+                context.signal?.throwIfAborted();
+            };
+            const resolveScopes = () => {
+                assertCurrent();
+                if (!canRead)
+                    throw new Error("Memory access denied.");
+                // undefined is the store's internal bypass sentinel, not a host read grant.
+                const filter = params.resolveScopeFilterForAgent?.(agentId);
+                return filter?.length ? [...filter] : [];
+            };
+            const readSource = (entry, scopes) => {
+                if (!entry.scope || !scopes.includes(entry.scope))
+                    return null;
+                const lifecycle = parseSmartMetadata(entry.metadata);
+                if (!isMemoryActiveAt(lifecycle) || isMemoryExpired(lifecycle))
+                    return null;
+                const corpus = parseCanonicalCorpusMetadata(entry.metadata);
+                // Canonical corpus provenance is narrower than the general scope ACL.
+                if (corpus?.agentId && corpus.agentId !== agentId)
+                    return null;
+                if (corpus?.source === "sessions") {
+                    return canSearchSessions && corpus.agentId === agentId ? "sessions" : null;
+                }
+                return "memory";
+            };
+            const provider = {
+                capabilities: { sources, pagination: false, projectFilter: false, candidates: [] },
+                async search(request) {
+                    const scopes = resolveScopes();
+                    const requested = request.sources?.length ? request.sources : sources;
+                    if (requested.some((source) => !sources.includes(source)) ||
+                        request.cursor !== undefined || request.activeProjectKeys?.length) {
+                        throw new Error("Unsupported memory search option.");
+                    }
+                    const query = request.query.trim();
+                    if (!query || scopes.length === 0)
+                        return { hits: [], coverage: "complete" };
+                    if (!params.retriever)
+                        throw new Error("Memory retrieval is unavailable.");
+                    const limit = clampResultLimit(request.maxResults);
+                    let candidates;
+                    try {
+                        candidates = await params.retriever.retrieve({
+                            query,
+                            limit: Math.min(20, limit * 3),
+                            scopeFilter: scopes,
+                            signal: context.signal,
+                        });
+                    }
+                    catch {
+                        assertCurrent();
+                        throw new Error("Memory search failed. Check the Gateway log.");
+                    }
+                    const currentScopes = resolveScopes();
+                    const hits = candidates.flatMap((result) => {
+                        const source = readSource(result.entry, currentScopes);
+                        if (!source || !requested.includes(source) || !Number.isFinite(result.score) ||
+                            result.score < (request.minScore ?? 0))
+                            return [];
+                        const reference = memoryReference(result.entry);
+                        const excerpt = result.entry.text.slice(0, 2_000).replace(/[\uD800-\uDBFF]$/, "");
+                        return [{ reference, excerpt, score: result.score, source,
+                                citations: [{ label: NATIVE_PROVIDER_ID + ":" + reference.id, reference }] }];
+                    }).slice(0, limit);
+                    return { hits };
+                },
+                async get(request) {
+                    const scopes = resolveScopes();
+                    const ref = request.reference;
+                    if (scopes.length === 0 || ref.providerId !== NATIVE_PROVIDER_ID ||
+                        ref.fragment !== undefined || !ref.id || ref.id.length > 256) {
+                        return { status: "not_found" };
+                    }
+                    if (!params.store)
+                        throw new Error("Memory store is unavailable.");
+                    let entry;
+                    try {
+                        entry = await params.store.getById(ref.id, scopes);
+                    }
+                    catch {
+                        assertCurrent();
+                        throw new Error("Memory read failed. Check the Gateway log.");
+                    }
+                    const currentScopes = resolveScopes();
+                    if (!entry || entry.id !== ref.id || !readSource(entry, currentScopes)) {
+                        return { status: "not_found" };
+                    }
+                    const reference = memoryReference(entry);
+                    if (ref.revision !== undefined && ref.revision !== reference.revision) {
+                        return { status: "not_found" };
+                    }
+                    const { text, from, lines, truncated, nextFrom } = buildReadResult(entry, "", request.from, Math.min(250, request.lines ?? 250));
+                    return { status: "ok", reference, text, from, lines, truncated, nextFrom };
+                },
+                async health() {
+                    assertCurrent();
+                    const status = params.getRuntimeStatus();
+                    if (!params.store || !params.retriever || !status.retrievalAvailable) {
+                        return { status: "unavailable", message: "Memory retrieval is unavailable." };
+                    }
+                    return status.embeddingAvailable
+                        ? { status: "ready" }
+                        : { status: "degraded", message: "Memory embedding is unavailable." };
+                },
+                async close() { closed = true; },
+            };
+            return { provider };
+        },
+    };
+}
 export function createOpenClawMemoryCapability(params) {
     const managers = new Set();
     return {
         promptBuilder: buildMemoryLancePromptSection,
         flushPlanResolver: buildMemoryLanceFlushPlan,
+        providerRuntime: createNativeProviderRuntime(params),
         runtime: {
             async getMemorySearchManager(runtimeParams) {
                 const manager = await createMemoryLanceSearchManager(params, runtimeParams.agentId ?? "main");
